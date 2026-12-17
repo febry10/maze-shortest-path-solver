@@ -7,6 +7,10 @@ each neighbour test is a single array lookup.  The smaller frontier
 is expanded first, and a level that meets the other side returns the
 best candidate found in that whole level (the first meeting level
 always contains a shortest path, so the level minimum is exact).
+When a frontier narrows to a single cell, the search walks the
+corridor step by step with no per-level list allocation — each step
+is exactly one BFS level, so the result is identical, only faster
+on long thin mazes where plain BFS used to win.
 
 Open grids (no walls anywhere) are answered directly with the
 Manhattan distance, which costs one C-speed count of '#'.
@@ -20,6 +24,105 @@ import os
 
 # translate() table: '#' (35) -> 3 (wall), everything else -> 0 (open).
 _TABLE = bytes(35) + b"\x03" + bytes(220)
+
+
+def _walk_corridor(side, dist, width, u, d, mark, other):
+    """Advance a one-cell BFS frontier along a corridor.
+
+    u is the sole frontier cell, at distance d from its origin,
+    marked `mark`; `other` marks the opposite side.  Each step is
+    exactly one BFS level: the single unvisited neighbour (if any)
+    becomes the next frontier at d+1 — precisely what the general
+    level expansion would do for a one-cell frontier, only without
+    allocating a list per level.
+
+    Returns (kind, a, b):
+      (0, best, 0): the walk met the other side; best is the exact
+        shortest-path length.  It is exact because any route through
+        an unvisited neighbour of u is longer: the other side has
+        not reached that neighbour yet, so it is farther from the
+        goal than any cell the other side has already visited.
+      (1, 0, 0): the frontier died — no unvisited neighbour and no
+        meeting — so there is no path.
+      (2, cells, d2): the frontier branched; cells is the next
+        level, already marked, at distance d2 = d+1.
+    """
+    big = 1 << 62
+    while True:
+        fwd = -1
+        rest = None
+        n = 0
+        best = big
+        v = u - 1
+        t = side[v]
+        if t == 0:
+            n += 1
+            if n == 1:
+                fwd = v
+            elif n == 2:
+                rest = [fwd, v]
+            else:
+                rest.append(v)
+        elif t == other:
+            c = d + 1 + dist[v]
+            if c < best:
+                best = c
+        v = u + 1
+        t = side[v]
+        if t == 0:
+            n += 1
+            if n == 1:
+                fwd = v
+            elif n == 2:
+                rest = [fwd, v]
+            else:
+                rest.append(v)
+        elif t == other:
+            c = d + 1 + dist[v]
+            if c < best:
+                best = c
+        v = u - width
+        t = side[v]
+        if t == 0:
+            n += 1
+            if n == 1:
+                fwd = v
+            elif n == 2:
+                rest = [fwd, v]
+            else:
+                rest.append(v)
+        elif t == other:
+            c = d + 1 + dist[v]
+            if c < best:
+                best = c
+        v = u + width
+        t = side[v]
+        if t == 0:
+            n += 1
+            if n == 1:
+                fwd = v
+            elif n == 2:
+                rest = [fwd, v]
+            else:
+                rest.append(v)
+        elif t == other:
+            c = d + 1 + dist[v]
+            if c < best:
+                best = c
+        if best != big:
+            return 0, best, 0
+        if n == 0:
+            return 1, 0, 0
+        if n == 1:
+            side[fwd] = mark
+            dist[fwd] = d + 1
+            d += 1
+            u = fwd
+            continue
+        for w in rest:
+            side[w] = mark
+            dist[w] = d + 1
+        return 2, rest, d + 1
 
 
 def solve_maze(rows, chunk):
@@ -37,7 +140,9 @@ def solve_maze(rows, chunk):
             er, ec = i, j
 
     # No walls anywhere: the shortest path is the Manhattan distance.
-    if chunk.count(35) == 0:
+    # find() stops at the first '#' (usually within the first row),
+    # while count() would scan the whole chunk even when walls exist.
+    if chunk.find(35) < 0:
         return abs(sr - er) + abs(sc - ec)
 
     width = ncols + 2
@@ -61,6 +166,18 @@ def solve_maze(rows, chunk):
     big = 1 << 62
     while cur_s and cur_e:
         if len(cur_s) <= len(cur_e):
+            if len(cur_s) == 1:
+                # Corridor walk: a one-cell frontier advances step by
+                # step with no per-level list allocation (each step
+                # is exactly one BFS level — see _walk_corridor).
+                kind, a, b = _walk_corridor(side, dist, width, cur_s[0], ds, 1, 2)
+                if kind == 0:
+                    return a
+                if kind == 1:
+                    return -1
+                cur_s = a
+                ds = b
+                continue
             ds += 1
             best = big
             nxt = []
@@ -110,6 +227,16 @@ def solve_maze(rows, chunk):
                 return best
             cur_s = nxt
         else:
+            if len(cur_e) == 1:
+                # Corridor walk from the goal side (see _walk_corridor).
+                kind, a, b = _walk_corridor(side, dist, width, cur_e[0], de, 2, 1)
+                if kind == 0:
+                    return a
+                if kind == 1:
+                    return -1
+                cur_e = a
+                de = b
+                continue
             de += 1
             best = big
             nxt = []
